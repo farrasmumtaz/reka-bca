@@ -73,26 +73,20 @@ def test_fitur_25_tidak_mengintip_masa_depan():
 
 def test_fallback_ticker_eksternal():
     df, ext, bundel = _muat_data()
-    prev_yf = sys.modules.get("yfinance")
-    fake_yf = types.SimpleNamespace()
+    orig_unduh = pl._unduh_ticker_yahoo
 
-    def mock_download(ticker, *a, **k):
+    def mock_unduh(ticker, *a, **k):
         if ticker == "^JKSE":
             raise ConnectionError("simulasi gagal ^JKSE")
-        s = ext[["Date", ticker]].dropna().set_index("Date").rename(columns={ticker: "Close"})
-        return s
+        return ext[["Date", ticker]].dropna().rename(columns={ticker: "Close"})
 
-    fake_yf.download = mock_download
-    sys.modules["yfinance"] = fake_yf
+    pl._unduh_ticker_yahoo = mock_unduh
     try:
         ext_fb, status_fb = pl.muat_data_eksternal(
             tanggal_bbca_akhir=df["Date"].iloc[-1], gunakan_live=True
         )
     finally:
-        if prev_yf is None:
-            sys.modules.pop("yfinance", None)
-        else:
-            sys.modules["yfinance"] = prev_yf
+        pl._unduh_ticker_yahoo = orig_unduh
 
     assert status_fb["fallback_aktif"] is True
     assert "^JKSE" in status_fb["ticker_gagal"]
