@@ -1,6 +1,10 @@
 [theme]
 base = "light"
-primaryColor = "#0b5cab"
-backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f1f4f8"
-textColor = "#191919"
+primaryColor = "#0066AE"
+backgroundColor = "#F4F7FB"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+baseRadius = "0.75rem"
+showSidebarBorder = true
+font = "sans serif"
