@@ -69,7 +69,7 @@ st.write("Pilih tanggal, lalu lihat perkiraan harga penutupan beserta rentang ke
 
 with st.sidebar:
     st.header("Pengaturan")
-    terbaru = st.toggle("Pakai data terbaru", value=False,
+    terbaru = st.toggle("Pakai data terbaru", value=True,
                         help="Mengambil harga terakhir dari Yahoo Finance. Jika mati, dipakai data proyek.")
     df = muat_data()
     if terbaru:
