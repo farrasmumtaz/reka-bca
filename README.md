@@ -1,35 +1,39 @@
-# Prediksi Harga Penutupan Saham BBCA
+# RekaBCA — Aplikasi Prediksi Harga Penutupan BBCA.JK (v2)
 
-Aplikasi Streamlit untuk proyek akhir Datascape Academy 2026 (topik Time-Series). Pengguna memilih tanggal, lalu aplikasi menampilkan riwayat harga, kurva prediksi, dan rentang kemungkinan 80%.
+Aplikasi Streamlit untuk proyek akhir Datascape Academy 2026 (topik Time-Series). Pengguna memilih tanggal (maksimal **20 hari kerja** ke depan), lalu aplikasi menampilkan riwayat harga, kurva prediksi dalam **fraksi harga BEI**, dan rentang kemungkinan 80%.
 
-Model: Random Forest yang memprediksi return hari berikutnya dari 21 fitur, diulang dengan simulasi untuk tanggal yang lebih jauh. Di data uji, model ini **belum mengalahkan** tebakan "harga besok = harga hari ini". Bukan saran investasi.
+> **Disclaimer:** Alat ini dibuat untuk **riset dan edukasi**, bukan saran investasi.
 
-## Menjalankan di komputer
+## Model & Evaluasi v2
+- **Rentang data latih:** `2 Jan 2020 – 30 Nov 2026` (**1.614 baris** siap latih).
+- **Model terpilih:** `RF_abs_error` Batch 1+2 (`max_depth=3`, `min_samples_leaf=25`, `criterion="absolute_error"`), **25 fitur** (18 fitur internal + 7 fitur eksternal `^JKSE`, `BBRI.JK`, `BMRI.JK`, `BBNI.JK`, `IDR=X`).
+- **Hasil uji utama (323 hari):**
+  - MAE kontinu: **`Rp109,02`** (fraksi BEI **`Rp109,07`**) vs Baseline Naive `Rp109,86` dan RF lama `Rp110,12`.
+  - Akurasi arah: **`57,58%`** | F1 macro: **`0,576`** | ROC AUC: **`0,582`**.
+  - Walk-forward (`2024-H1` s.d. `2026-FY`): menang **`5/5` periode**.
+  - Kalibrasi rentang 80%: rata-rata **`76,72%`** (residual polos 250 hari terakhir).
+- **Fitur teratas:** `bbca_vs_peer` (`0,1575`), `bbca_minus_ihsg` (`0,1179`), `close_ma5_ratio` (`0,0778`), `ret_1d` (`0,0772`).
+- **Catatan jujur:** margin keunggulan terhadap baseline tipis (*shrinkage* OOF awal masih `alpha = 0.0`), dan `R² harga` yang tinggi (~`0,979`) tidak sama dengan `R² return` (`-0,0019`).
 
-Butuh Python 3.12 atau lebih baru.
+## Menjalankan di Komputer
 
-```
+```bash
 pip install -r requirements.txt
-streamlit run app.py
+python -m streamlit run app.py
 ```
 
-## Mendapatkan link publik (Streamlit Community Cloud)
+Juga dapat dijalankan dari root repositori:
+```bash
+python -m streamlit run aplikasi/app.py
+```
 
-1. Buat repositori GitHub publik, lalu unggah seluruh isi folder ini, termasuk `model_bbca.joblib` dan folder `.streamlit`.
-2. Buka https://share.streamlit.io dan masuk dengan akun GitHub.
-3. Pilih **Create app**, lalu pilih repositorinya. Isi *Main file path* dengan `app.py`.
-4. Di **Advanced settings**, pilih Python 3.12.
-5. Tekan **Deploy**. Link `https://....streamlit.app` yang muncul adalah link aplikasi untuk form.
-
-## Isi folder
-
+## Isi Folder
 | File | Isi |
 |---|---|
-| `app.py` | Tampilan aplikasi |
-| `pipeline.py` | Pembersihan data, fitur, pelatihan, dan ramalan |
-| `model_bbca.joblib` | Model final |
-| `bbca_raw.csv` | Data harian BBCA.JK dari Yahoo Finance, 2 Januari 2020 sampai 30 November 2026 |
-| `day3_hasil_evaluasi.csv`, `day4_uji_mundur.csv` | Hasil evaluasi yang ditampilkan di aplikasi |
-| `test_aplikasi.py` | Uji otomatis (`pip install pytest`, lalu `pytest`) |
-
-Jika versi pustaka diubah, latih ulang model dengan menjalankan notebook, karena file model terikat pada versi scikit-learn.
+| `app.py` | Tampilan aplikasi Streamlit (termasuk tab Transparansi & Evaluasi) |
+| `pipeline.py` | Pembersihan data, 25 fitur, fallback 6 ticker, simulasi 20 hari, pembulatan BEI |
+| `model_bbca.joblib` | Artifact model v2 + metadata + pool residual polos 250 hari |
+| `bbca_raw.csv` | Data harian BBCA.JK (2 Jan 2020 – 30 Nov 2026) |
+| `cache_eksternal_v2.csv` | Cache lokal 5 ticker eksternal untuk mode fallback |
+| `hasil_*_v2.csv` | Hasil evaluasi, walk-forward, dan kalibrasi yang ditampilkan di UI |
+| `test_aplikasi.py` | Uji otomatis v2 (`python test_aplikasi.py` atau `pytest`) |

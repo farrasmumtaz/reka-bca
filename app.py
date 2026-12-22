@@ -1,4 +1,7 @@
-"""Aplikasi prediksi harga penutupan BBCA (Datascape Academy 2026).
+"""Aplikasi prediksi harga penutupan BBCA v2 (RekaBCA — Datascape Academy 2026).
+
+Menggabungkan redesign UI modern (commit 1d4861b) dengan model v2 (25 fitur,
+fraksi harga BEI, filter libur BEI 2026-2027, dan fallback 6 ticker).
 
 Jalankan: streamlit run app.py
 """
@@ -32,7 +35,7 @@ RENTANG_LABEL = {
 }
 
 st.set_page_config(
-    page_title="Prediksi Harga BBCA",
+    page_title="Prediksi Harga BBCA (RekaBCA v2)",
     page_icon=":chart_with_upwards_trend:",
     layout="wide",
     initial_sidebar_state="auto",
@@ -257,13 +260,26 @@ def rupiah(x):
     return "Rp" + f"{x:,.0f}".replace(",", ".")
 
 
+def rupiah_desimal(x):
+    return "Rp" + f"{x:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
 def persen(x):
     return f"{x:+.2f}%".replace(".", ",")
 
 
 def tanggal_id(t):
+    t = pd.Timestamp(t)
     bulan = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
     return f"{t.day} {bulan[t.month - 1]} {t.year}"
+
+
+def _cari_csv(nama: str) -> Path:
+    for base in (FOLDER, FOLDER.parent):
+        p = base / nama
+        if p.exists():
+            return p
+    return FOLDER / nama
 
 
 @st.cache_resource
@@ -272,31 +288,21 @@ def muat_model():
 
 
 @st.cache_data
-def muat_data():
-    return pl.bersihkan(pd.read_csv(FOLDER / "bbca_raw.csv", parse_dates=["Date"]))
+def muat_data_lokal():
+    df = pl.bersihkan(pd.read_csv(FOLDER / "bbca_raw.csv", parse_dates=["Date"]))
+    ext = pl.muat_cache_eksternal()
+    status = {"fallback_aktif": False, "ticker_gagal": [], "pesan": "Memakai data proyek dan cache eksternal lokal."}
+    return df, ext, status
 
 
-@st.cache_data(ttl=3600, show_spinner="Mengambil data dari Yahoo Finance...")
+@st.cache_data(ttl=3600, show_spinner="Mengambil data 6 ticker dari Yahoo Finance...")
 def muat_data_terbaru():
-    import yfinance as yf
-    df = yf.download("BBCA.JK", start="2020-01-01", auto_adjust=False, progress=False, timeout=20)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df.reset_index()
-    df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None)
-    # Harga hari ini belum final sebelum bursa tutup, jadi baris itu dibuang.
-    kini = pd.Timestamp.now(tz="Asia/Jakarta").tz_localize(None)
-    if kini.hour < 17:
-        df = df[df["Date"] < kini.normalize()]
-    df = pl.bersihkan(df)
-    if len(df) < 300:
-        raise ValueError("data yang diterima tidak lengkap")
-    return df
+    return pl.muat_data_terbaru_lengkap(start="2020-01-01")
 
 
 @st.cache_data(show_spinner="Menghitung prediksi...")
-def hitung_ramalan(df, horizon):
-    return pl.ramal(muat_model(), df, horizon)
+def hitung_ramalan(df, ext, horizon):
+    return pl.ramal(muat_model(), df, horizon, ext_df=ext)
 
 
 def buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang):
@@ -310,13 +316,12 @@ def buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang):
         "prediksi": [harga_kini],
         "atas": [harga_kini],
     })
-    kurva = pd.concat([sambung, ramalan], ignore_index=True)
+    kurva = pd.concat([sambung, ramalan[["Date", "bawah", "prediksi", "atas"]]], ignore_index=True)
     garis = pd.concat([
         riwayat,
         kurva[["Date", "prediksi"]].rename(columns={"prediksi": "Harga"}).assign(Seri="Prediksi"),
     ], ignore_index=True)
 
-    # Skala sumbu Y dinamis dengan ruang napas atas-bawah
     semua_harga = pd.concat([riwayat["Harga"], kurva["bawah"], kurva["atas"]], ignore_index=True)
     y_min, y_max = float(semua_harga.min()), float(semua_harga.max())
     pad = max((y_max - y_min) * 0.08, 50.0)
@@ -326,13 +331,8 @@ def buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang):
         "Date:T",
         title=None,
         axis=alt.Axis(
-            grid=False,
-            format="%d/%m/%y",
-            labelColor=ABU,
-            tickColor=GARIS,
-            domainColor=GARIS,
-            labelFontSize=11,
-            tickCount=7,
+            grid=False, format="%d/%m/%y", labelColor=ABU,
+            tickColor=GARIS, domainColor=GARIS, labelFontSize=11, tickCount=7,
         ),
     )
     sumbu_y = alt.Y(
@@ -341,89 +341,36 @@ def buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang):
         scale=alt.Scale(domain=domain_y, nice=False),
         axis=alt.Axis(
             labelExpr="replace(format(datum.value, ',.0f'), ',', '.')",
-            gridColor="#EEF2F6",
-            gridDash=[3, 3],
-            domain=False,
-            ticks=False,
-            labelColor=ABU,
-            titleColor=ABU,
-            titleFontSize=11,
-            labelFontSize=11,
-            titlePadding=10,
+            gridColor="#EEF2F6", gridDash=[3, 3], domain=False, ticks=False,
+            labelColor=ABU, titleColor=ABU, titleFontSize=11, labelFontSize=11, titlePadding=10,
         ),
     )
 
-    # Area halus di bawah harga aktual
-    area_aktual = alt.Chart(riwayat).mark_area(
-        opacity=0.07,
-        color=TINTA,
-        line=False,
-    ).encode(
+    area_aktual = alt.Chart(riwayat).mark_area(opacity=0.07, color=TINTA, line=False).encode(
         x=sumbu_x,
         y=alt.Y("Harga:Q", scale=alt.Scale(domain=domain_y, nice=False)),
         y2=alt.datum(domain_y[0]),
     )
-
-    # Pita rentang kemungkinan 80% + tepi halus
-    pita = alt.Chart(kurva).mark_area(
-        color=BIRU,
-        opacity=0.14,
-    ).encode(
+    pita = alt.Chart(kurva).mark_area(color=BIRU, opacity=0.16).encode(
         x=sumbu_x,
         y=alt.Y("bawah:Q", scale=alt.Scale(domain=domain_y, nice=False)),
         y2="atas:Q",
     )
-    tepi_atas = alt.Chart(kurva).mark_line(
-        color=BIRU_TERANG,
-        strokeDash=[3, 3],
-        strokeWidth=1,
-        opacity=0.6,
-    ).encode(x=sumbu_x, y=alt.Y("atas:Q", scale=alt.Scale(domain=domain_y, nice=False)))
-    tepi_bawah = alt.Chart(kurva).mark_line(
-        color=BIRU_TERANG,
-        strokeDash=[3, 3],
-        strokeWidth=1,
-        opacity=0.6,
-    ).encode(x=sumbu_x, y=alt.Y("bawah:Q", scale=alt.Scale(domain=domain_y, nice=False)))
-
-    # Garis vertikal pemisah batas data aktual vs prediksi
-    df_batas = pd.DataFrame({"Date": [terakhir], "Label": ["Batas data"]})
-    garis_batas = alt.Chart(df_batas).mark_rule(
-        color="#94A3B8",
-        strokeDash=[4, 4],
-        strokeWidth=1.2,
-    ).encode(x="Date:T")
-
-    # Garis utama aktual & prediksi
-    lini = alt.Chart(garis).mark_line(strokeWidth=2.2).encode(
+    lini = alt.Chart(garis).mark_line(strokeWidth=2.3).encode(
         x=sumbu_x,
         y=sumbu_y,
         color=alt.Color(
             "Seri:N",
             scale=alt.Scale(domain=["Harga aktual", "Prediksi"], range=[TINTA, BIRU]),
-            legend=alt.Legend(
-                orient="top",
-                direction="horizontal",
-                title=None,
-                symbolType="stroke",
-                symbolStrokeWidth=3,
-                labelFontSize=12,
-                labelColor=TINTA,
-            ),
+            legend=alt.Legend(orient="top-left", title=None, symbolType="stroke", labelFontSize=12, labelColor=TINTA),
         ),
     )
-
-    # Interaksi hover dengan crosshair vertikal
     dekat = alt.selection_point(nearest=True, on="pointerover", fields=["Date"], empty=False)
-    crosshair = alt.Chart(garis).mark_rule(
-        color="#CBD5E1",
-        strokeWidth=1,
-    ).encode(
-        x="Date:T",
-        opacity=alt.condition(dekat, alt.value(1), alt.value(0)),
+    aturan = alt.Chart(garis).mark_rule(color="#94A3B8", strokeDash=[4, 4], strokeWidth=1).encode(
+        x=sumbu_x,
+        opacity=alt.condition(dekat, alt.value(0.8), alt.value(0)),
     ).add_params(dekat)
-
-    titik = alt.Chart(garis).mark_point(size=75, filled=True, stroke="#FFFFFF", strokeWidth=1.5).encode(
+    titik = alt.Chart(garis).mark_point(size=75, filled=True, stroke="#FFFFFF", strokeWidth=2).encode(
         x=sumbu_x,
         y=sumbu_y,
         color=alt.Color("Seri:N", legend=None),
@@ -434,44 +381,41 @@ def buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang):
             alt.Tooltip("Harga:Q", title="Harga (Rp)", format=",.0f"),
         ],
     )
-
-    chart = (
-        area_aktual
-        + pita
-        + tepi_atas
-        + tepi_bawah
-        + garis_batas
-        + lini
-        + crosshair
-        + titik
-    ).properties(height=420).configure_view(stroke=None)
-    return chart
+    return (area_aktual + pita + lini + aturan + titik).properties(height=420).configure_view(stroke=None)
 
 
-# --- Sidebar pengaturan ---
+bundel = muat_model()
+tgl_latih = bundel.get("tanggal_latih_terakhir", "2026-11-30")
+
 with st.sidebar:
-    st.markdown(f"### :material/tune: Pengaturan")
+    st.markdown(f"<h3 style='margin:0 0 0.2rem 0; color:{TINTA};'>Pengaturan</h3>", unsafe_allow_html=True)
+    st.caption("Sesuaikan sumber data dan horizon prediksi.")
+    st.divider()
+
     terbaru = st.toggle(
-        "Pakai data terbaru",
+        "Pakai data terbaru (Yahoo Finance)",
         value=True,
-        help="Mengambil harga penutupan terakhir dari Yahoo Finance (BBCA.JK). Jika mati, dipakai data proyek.",
+        help="Mengambil BBCA.JK, ^JKSE, BBRI.JK, BMRI.JK, BBNI.JK, dan IDR=X dengan fallback otomatis ke cache lokal.",
     )
-    df = muat_data()
-    pakai_live = False
+    df, ext, status_data = muat_data_lokal()
+    sumber_label = "Data proyek"
     if terbaru:
         try:
-            df = muat_data_terbaru()
-            pakai_live = True
-        except Exception:
-            st.warning("Data terbaru tidak bisa diambil. Aplikasi memakai data proyek.")
+            df, ext, status_data = muat_data_terbaru()
+            sumber_label = "Live Yahoo Finance" if not status_data.get("fallback_aktif") else "Live (Fallback Cache)"
+        except Exception as exc:
+            sumber_label = "Data proyek (fallback)"
+            status_data = {
+                "fallback_aktif": True,
+                "ticker_gagal": ["BBCA.JK"] + pl.TICKER_EKSTERNAL,
+                "pesan": f"Data terbaru gagal diunduh ({type(exc).__name__}: {exc}). Memakai data proyek dan cache lokal.",
+            }
 
     terakhir = df["Date"].iloc[-1]
     pilihan = pl.tanggal_berikutnya(terakhir, pl.MAKS_HORIZON)
-
-    # Kunci memuat tanggal data, supaya batas kalender ikut berubah saat data diganti.
     target = st.date_input(
         "Prediksi sampai tanggal",
-        value=pilihan[9].date(),
+        value=pilihan[min(9, len(pilihan) - 1)].date(),
         min_value=pilihan[0].date(),
         max_value=pilihan[-1].date(),
         format="DD/MM/YYYY",
@@ -479,230 +423,197 @@ with st.sidebar:
     )
 
     st.divider()
-    st.caption(
-        f"**Sumber aktif:** {'Yahoo Finance (Live)' if pakai_live else 'Dataset Proyek'}\n\n"
-        f"**Data sampai:** {tanggal_id(terakhir)}\n\n"
-        f"**Batas prediksi:** {pl.MAKS_HORIZON} hari kerja (libur bursa tidak diperhitungkan)."
-    )
-    st.info(
-        "Bukan saran investasi. Lihat tab **Kinerja model** untuk perbandingan dengan baseline naive.",
-        icon=":material/info:",
-    )
+    st.caption(f"**Sumber:** {sumber_label}")
+    st.caption(f"**Data terakhir:** {tanggal_id(terakhir)}")
+    st.caption(f"**Model dilatih hingga:** {tanggal_id(tgl_latih)}")
+    st.caption(f"**Versi model:** `{bundel.get('versi_model', 'v2')}` (25 fitur)")
+    st.caption(f"Horizon maksimal: {pl.MAKS_HORIZON} hari kerja (melewati akhir pekan & hari libur BEI 2026–2027).")
+    if status_data.get("fallback_aktif"):
+        st.warning(status_data.get("pesan", "Fallback cache eksternal aktif."))
+    st.caption("Disclaimer: alat ini khusus untuk riset dan edukasi, bukan saran investasi.")
 
-# --- Kalkulasi utama ---
 horizon = int((pilihan <= pd.Timestamp(target)).sum())
-ramalan = hitung_ramalan(df, horizon)
-akhir = ramalan.iloc[-1]
-harga_kini = float(df["Close"].iloc[-1])
-harga_sebelum = float(df["Close"].iloc[-2]) if len(df) > 1 else harga_kini
-delta_harian = (harga_kini / harga_sebelum - 1) * 100
-delta_pred = (akhir["prediksi"] / harga_kini - 1) * 100
-selisih_rp = akhir["prediksi"] - harga_kini
-lebar_rentang = akhir["atas"] - akhir["bawah"]
+ramalan = hitung_ramalan(df, ext, horizon)
+akhir, harga_kini = ramalan.iloc[-1], float(df["Close"].iloc[-1])
 
 # --- Hero Header ---
-badge_sumber = (
-    '<span class="bbca-badge bbca-badge-live">LIVE · YAHOO FINANCE</span>'
-    if pakai_live
-    else '<span class="bbca-badge bbca-badge-muted">DATA PROYEK</span>'
-)
+badge_cls = "bbca-badge-live" if (terbaru and not status_data.get("fallback_aktif")) else "bbca-badge-muted"
 st.markdown(
     f"""
     <div class="bbca-hero">
         <div class="bbca-title-wrap">
             <div class="bbca-ticker-row">
-                <span class="bbca-badge">IDX: BBCA</span>
-                {badge_sumber}
+                <span class="bbca-badge">IDX: BBCA.JK</span>
+                <span class="bbca-badge {badge_cls}">{sumber_label}</span>
+                <span class="bbca-badge bbca-badge-muted">Model v2 · 25 Fitur</span>
             </div>
-            <h1 class="bbca-title">Prediksi Harga Penutupan Saham BBCA</h1>
-            <p class="bbca-subtitle">Pilih tanggal target untuk melihat perkiraan harga penutupan dan rentang kemungkinan 80% berbasis simulasi Random Forest.</p>
+            <h1 class="bbca-title">Prediksi Harga Penutupan BBCA</h1>
+            <p class="bbca-subtitle">Estimasi fraksi harga BEI dan rentang kemungkinan 80% hingga 20 hari kerja ke depan.</p>
         </div>
         <div class="bbca-meta">
-            <div>Terakhir diperbarui</div>
-            <div><strong>{tanggal_id(terakhir)}</strong></div>
-            <div>Datascape Academy 2026</div>
+            <div>Data terakhir: <strong>{tanggal_id(terakhir)}</strong></div>
+            <div>Model dilatih: <strong>{tanggal_id(tgl_latih)}</strong></div>
+            <div>Horizon: <strong>{horizon} hari bursa</strong></div>
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
+if status_data.get("fallback_aktif"):
+    st.warning(f"Mode fallback cache aktif — {status_data.get('pesan', '')}")
 if akhir["Date"].date() != target:
-    st.info(
-        f"Tanggal yang dipilih jatuh di akhir pekan. Ditampilkan prediksi untuk hari kerja sebelumnya: **{tanggal_id(akhir['Date'])}**.",
-        icon=":material/calendar_today:",
-    )
+    st.info(f"Tanggal yang dipilih jatuh di akhir pekan atau hari libur BEI. Ditampilkan prediksi untuk {tanggal_id(akhir['Date'])}.")
 
-# --- KPI Cards (4 kolom seimbang dengan sparkline) ---
-k1, k2, k3, k4 = st.container(key="kpi").columns(4)
-spark_30 = df["Close"].tail(30).tolist()
-k1.metric(
-    label=f"Harga terakhir ({tanggal_id(terakhir)})",
-    value=rupiah(harga_kini),
-    delta=f"{persen(delta_harian)} (1 hari)",
-    border=True,
-    chart_data=spark_30,
-    chart_type="line",
-    height="stretch",
-)
-k2.metric(
-    label=f"Prediksi {tanggal_id(akhir['Date'])}",
-    value=rupiah(akhir["prediksi"]),
-    delta=f"{persen(delta_pred)} ({'+' if selisih_rp >= 0 else '-'}{rupiah(abs(selisih_rp))})",
-    border=True,
-    height="stretch",
-)
-k3.metric(
-    label="Rentang kemungkinan (80%)",
-    value=f"{rupiah(akhir['bawah'])} – {rupiah(akhir['atas'])[2:]}",
-    delta=f"Lebar ± {rupiah(lebar_rentang / 2)}",
-    delta_color="off",
-    delta_arrow="off",
-    border=True,
-    height="stretch",
-)
-k4.metric(
-    label="Horizon prediksi",
-    value=f"{horizon} hari kerja",
-    delta="500 jalur simulasi",
-    delta_color="off",
-    delta_arrow="off",
-    border=True,
-    height="stretch",
-)
+# --- KPI Cards ---
+with st.container(key="kpi"):
+    k1, k2, k3 = st.columns([1, 1, 1.35])
+    with k1:
+        st.metric(f"Harga terakhir ({tanggal_id(terakhir)})", rupiah(harga_kini))
+    with k2:
+        st.metric(
+            f"Prediksi BEI {tanggal_id(akhir['Date'])}",
+            rupiah(akhir["prediksi"]),
+            persen((akhir["prediksi"] / harga_kini - 1) * 100),
+        )
+        st.caption(f"Estimasi kontinu model: {rupiah_desimal(akhir['prediksi_kontinu'])}")
+    with k3:
+        st.metric("Rentang kemungkinan (80%)", f"{rupiah(akhir['bawah'])} - {rupiah(akhir['atas'])[2:]}")
+        st.caption(f"Rentang kontinu: {rupiah_desimal(akhir['bawah_kontinu'])} - {rupiah_desimal(akhir['atas_kontinu'])[2:]}")
 
 st.write("")
 
-# --- Kartu Grafik Utama dengan Pemilih Rentang di Header ---
+# --- Kartu Grafik Utama ---
 with st.container(border=True):
-    ch_left, ch_right = st.container(key="kepala_grafik").columns([1.4, 1], vertical_alignment="center")
-    with ch_left:
-        st.markdown(f"**Pergerakan Historis & Proyeksi Harga BBCA**")
-    with ch_right:
-        rentang = st.segmented_control(
-            "Riwayat yang ditampilkan",
-            options=list(RENTANG.keys()),
-            default="6 bulan",
-            format_func=lambda k: RENTANG_LABEL[k],
-            selection_mode="single",
-            label_visibility="collapsed",
-            key="rentang_grafik",
-        )
-        if rentang is None:
-            rentang = "6 bulan"
+    with st.container(key="kepala_grafik"):
+        g_left, g_right = st.columns([1.4, 1], vertical_alignment="center")
+        with g_left:
+            st.markdown(f"<strong style='color:{TINTA}; font-size:1rem;'>Pergerakan Harga & Proyeksi</strong>", unsafe_allow_html=True)
+        with g_right:
+            rentang = st.segmented_control(
+                "Rentang riwayat",
+                options=list(RENTANG),
+                format_func=lambda k: RENTANG_LABEL[k],
+                default="6 bulan",
+                label_visibility="collapsed",
+            )
+            if rentang is None:
+                rentang = "6 bulan"
 
-    grafik = buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang)
-    st.altair_chart(grafik, width="stretch")
+    st.altair_chart(buat_grafik_ramalan(df, ramalan, terakhir, harga_kini, rentang), width="stretch")
     st.caption(
-        "Area biru muda menampilkan rentang 80% jalur simulasi (persentil ke-10 hingga ke-90). "
-        "Garis vertikal putus-putus menandai batas akhir data aktual. Makin jauh tanggal target, makin lebar rentangnya."
+        "Area biru muda: 80% jalur simulasi (residual polos 250 hari terakhir). "
+        "Output akhir dibulatkan ke fraksi harga BEI (kelipatan Rp25 untuk harga >= Rp5.000)."
     )
 
 st.write("")
 
 # --- Tabs Detail ---
-tab_tabel, tab_kinerja, tab_metode = st.tabs([
-    ":material/table_chart: Tabel prediksi",
-    ":material/analytics: Kinerja model",
-    ":material/menu_book: Cara kerja",
-])
+tab_tabel, tab_eval, tab_metode = st.tabs(["Tabel prediksi", "Transparansi & Evaluasi", "Cara kerja"])
 
 with tab_tabel:
-    with st.container(border=True):
-        t_head_l, t_head_r = st.columns([3, 1], vertical_alignment="center")
-        with t_head_l:
-            st.markdown(f"**Proyeksi harian hingga {tanggal_id(akhir['Date'])} ({horizon} hari kerja)**")
-        with t_head_r:
-            st.download_button(
-                "Unduh CSV",
-                ramalan.round({"bawah": 2, "prediksi": 2, "atas": 2}).to_csv(index=False),
-                "prediksi_bbca.csv",
-                "text/csv",
-                icon=":material/download:",
-                width="stretch",
-            )
-
-        tabel = pd.DataFrame({
-            "Hari ke-": range(1, len(ramalan) + 1),
-            "Tanggal": ramalan["Date"].dt.strftime("%d/%m/%Y"),
-            "Prediksi": ramalan["prediksi"].map(rupiah),
-            "Perubahan vs terakhir": ((ramalan["prediksi"] / harga_kini - 1) * 100).map(persen),
-            "Batas bawah (10%)": ramalan["bawah"].map(rupiah),
-            "Batas atas (90%)": ramalan["atas"].map(rupiah),
-        })
-        st.dataframe(tabel, hide_index=True, width="stretch")
-
-with tab_kinerja:
-    st.warning(
-        "Model ini belum lebih akurat daripada tebakan sederhana \"harga besok sama dengan harga hari ini\" "
-        "(baseline naive). Gunakan sebagai bahan belajar, bukan dasar jual beli saham.",
-        icon=":material/warning:",
+    tabel = ramalan.assign(Tanggal=ramalan["Date"].dt.strftime("%d/%m/%Y"))
+    for lama, baru in [
+        ("prediksi", "Prediksi (BEI)"),
+        ("bawah", "Batas bawah (BEI)"),
+        ("atas", "Batas atas (BEI)"),
+    ]:
+        tabel[baru] = tabel[lama].map(rupiah)
+    tabel["Prediksi kontinu"] = tabel["prediksi_kontinu"].map(rupiah_desimal)
+    st.dataframe(
+        tabel[["Tanggal", "Prediksi (BEI)", "Prediksi kontinu", "Batas bawah (BEI)", "Batas atas (BEI)"]],
+        hide_index=True,
+        width="stretch",
+    )
+    st.download_button(
+        "Unduh CSV",
+        ramalan.round({"bawah_kontinu": 2, "prediksi_kontinu": 2, "atas_kontinu": 2}).to_csv(index=False),
+        "prediksi_bbca_v2.csv",
+        "text/csv",
     )
 
-    eval_df = pd.read_csv(FOLDER / "day3_hasil_evaluasi.csv")
-    mundur = pd.read_csv(FOLDER / "day4_uji_mundur.csv")
+with tab_eval:
+    st.info(
+        "**Catatan jujur:** Model v2 (`RF_abs_error` B1+B2) mengalahkan baseline naive pada test split dan "
+        "5/5 periode walk-forward, tetapi **margin keunggulannya tipis** (`-Rp0,84/hari` pada test split). "
+        "Pada validasi awal (*out-of-fold*), pencarian *shrinkage* masih memilih `alpha = 0.0`, "
+        "yang menandakan sinyal return harian tetap didominasi noise pasar. Gunakan untuk riset/edukasi, bukan saran investasi."
+    )
 
-    with st.container(border=True):
-        st.markdown("**Evaluasi 1 hari ke depan (data uji)**")
-        e_tbl, e_cht = st.columns([1.35, 1], vertical_alignment="center")
-        with e_tbl:
-            st.dataframe(
-                eval_df.round(3),
-                hide_index=True,
-                width="stretch",
+    exp_path = _cari_csv("hasil_eksperimen_v2.csv")
+    wf_path = _cari_csv("hasil_walkforward_v2.csv")
+    cal_path = _cari_csv("hasil_kalibrasi_v2.csv")
+
+    if exp_path.exists():
+        with st.container(border=True):
+            st.markdown("**Perbandingan Model Utama (Test Split: 323 Hari)**")
+            exp_df = pd.read_csv(exp_path)
+            pilihan_utama = exp_df[
+                ((exp_df["Batch"] == "Baseline") & (exp_df["Model"].isin(["Baseline_naive", "RF_lama_21fitur"])))
+                | ((exp_df["Batch"] == "Batch1+Batch2") & (exp_df["Model"] == "RF_abs_error"))
+            ].copy()
+            kolom_tampil = [
+                "Batch", "Model", "MAE_Rp", "MAE_BEI_Rp", "RMSE_Rp", "MAPE_pct",
+                "R2_harga", "R2_return", "Akurasi_arah_pct", "ROC_AUC",
+            ]
+            st.dataframe(pilihan_utama[kolom_tampil].round(4), hide_index=True, width="stretch")
+            st.caption(
+                "**Perbedaan R² harga vs R² return:** `R² harga` terlihat tinggi (~0,979) karena level harga saham "
+                "sangat berkorelasi dengan harga kemarin. Metrik yang lebih jujur untuk menilai kemampuan prediksi "
+                "perubahan harian adalah `R² return` (`-0,0019`), walaupun metrik arah "
+                "(`Akurasi arah 57,58%`, `ROC AUC 0,582`) membaik dibanding baseline."
             )
-        with e_cht:
-            bar_mae = alt.Chart(eval_df).mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5, size=44).encode(
-                x=alt.X("Model:N", title=None, axis=alt.Axis(labelAngle=0, labelColor=TINTA, domainColor=GARIS)),
-                y=alt.Y("MAE (Rp):Q", title="MAE (Rp)", scale=alt.Scale(zero=False, padding=0.25),
-                        axis=alt.Axis(gridColor="#EEF2F6", labelColor=ABU, titleColor=ABU)),
-                color=alt.condition(
-                    alt.datum.Model == "Random Forest",
-                    alt.value(BIRU),
-                    alt.value("#94A3B8"),
-                ),
-                tooltip=["Model:N", alt.Tooltip("MAE (Rp):Q", format=".2f")],
-            ).properties(height=210, title=alt.Title("Perbandingan MAE (makin kecil makin baik)", fontSize=12, color=ABU)).configure_view(stroke=None)
-            st.altair_chart(bar_mae, width="stretch")
 
     st.write("")
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(border=True):
+            st.markdown("**Fitur Terpenting (Model v2)**")
+            imp = bundel.get("feature_importances", {})
+            if imp:
+                imp_df = pd.DataFrame([{"Fitur": k, "Kepentingan": v} for k, v in list(imp.items())[:10]])
+                chart_imp = (
+                    alt.Chart(imp_df)
+                    .mark_bar(color=BIRU, cornerRadiusEnd=4)
+                    .encode(
+                        x=alt.X("Kepentingan:Q", title="Feature Importance", axis=alt.Axis(gridColor="#EEF2F6", labelColor=ABU)),
+                        y=alt.Y("Fitur:N", sort="-x", title=None, axis=alt.Axis(labelColor=TINTA)),
+                        tooltip=["Fitur", alt.Tooltip("Kepentingan:Q", format=".4f")],
+                    )
+                    .properties(height=280)
+                    .configure_view(stroke=None)
+                )
+                st.altair_chart(chart_imp, width="stretch")
 
-    with st.container(border=True):
-        st.markdown("**Uji mundur multi-hari (data uji)**")
-        m_tbl, m_cht = st.columns([1.15, 1.2], vertical_alignment="center")
-        with m_tbl:
-            st.dataframe(
-                mundur[mundur["horizon"].isin([1, 5, 10, 20])].round(1).rename(columns={
-                    "horizon": "Hari ke depan",
-                    "jumlah_uji": "Jumlah uji",
-                    "cakupan rentang 80% (%)": "Masuk rentang 80% (%)",
-                }),
-                hide_index=True,
-                width="stretch",
-            )
-        with m_cht:
-            mundur_long = mundur.melt(
-                id_vars=["horizon"],
-                value_vars=["MAE model (Rp)", "MAE baseline (Rp)"],
-                var_name="Seri",
-                value_name="MAE",
-            )
-            line_mae = alt.Chart(mundur_long).mark_line(strokeWidth=2.2, point=True).encode(
-                x=alt.X("horizon:Q", title="Horizon (hari kerja)", axis=alt.Axis(grid=False, labelColor=ABU, titleColor=ABU)),
-                y=alt.Y("MAE:Q", title="MAE (Rp)", axis=alt.Axis(gridColor="#EEF2F6", labelColor=ABU, titleColor=ABU)),
-                color=alt.Color(
-                    "Seri:N",
-                    scale=alt.Scale(domain=["MAE model (Rp)", "MAE baseline (Rp)"], range=[BIRU, "#64748B"]),
-                    legend=alt.Legend(orient="top-left", title=None),
-                ),
-                tooltip=["horizon:Q", "Seri:N", alt.Tooltip("MAE:Q", format=".1f")],
-            ).properties(height=230).configure_view(stroke=None)
-            st.altair_chart(line_mae, width="stretch")
+    with c2:
+        if wf_path.exists():
+            with st.container(border=True):
+                st.markdown("**Walk-Forward Expanding Window (5/5 Menang)**")
+                wf_df = pd.read_csv(wf_path)
+                st.dataframe(wf_df.round(2), hide_index=True, width="stretch")
+                chart_wf = (
+                    alt.Chart(wf_df)
+                    .mark_bar(color=BIRU, cornerRadiusEnd=4)
+                    .encode(
+                        x=alt.X("Periode:N", title=None, axis=alt.Axis(labelColor=TINTA)),
+                        y=alt.Y("Selisih_Rp:Q", title="Selisih MAE Model - Naive (Rp)", axis=alt.Axis(gridColor="#EEF2F6", labelColor=ABU)),
+                        tooltip=["Periode", "Jumlah_hari", alt.Tooltip("Selisih_Rp:Q", format=".2f"), "Menang"],
+                    )
+                    .properties(height=180)
+                    .configure_view(stroke=None)
+                )
+                st.altair_chart(chart_wf, width="stretch")
 
-        st.caption(
-            f"Rentang 80% rata-rata hanya memuat **{mundur['cakupan rentang 80% (%)'].mean():.0f}%** harga sebenarnya "
-            "di data uji, jadi risiko aslinya lebih besar daripada yang digambarkan."
-        )
+    if cal_path.exists():
+        st.write("")
+        with st.container(border=True):
+            st.markdown("**Kalibrasi Rentang Prediksi 80% (Horizon 1–20 Hari)**")
+            cal_df = pd.read_csv(cal_path)
+            st.dataframe(cal_df.round(2), hide_index=True, width="stretch")
+            st.caption(
+                f"Rata-rata cakupan residual polos: **{cal_df['Cakupan_polos_pct'].mean():.2f}%** "
+                f"(dipakai di aplikasi karena paling dekat dengan target 80% dan membaik dari ~73% pada versi lama)."
+            )
 
 with tab_metode:
     c1, c2 = st.columns(2)
@@ -711,8 +622,8 @@ with tab_metode:
             """
             <div class="step-card">
                 <div class="step-num">1</div>
-                <p class="step-title">Ekstraksi 21 fitur teknikal</p>
-                <p class="step-desc">Model Random Forest membaca return beberapa hari terakhir, rasio harga terhadap rata-rata bergerak (MA5/20/50), volatilitas, RSI-14, rentang harian, perubahan volume, rezim tren, dan hari perdagangan.</p>
+                <p class="step-title">Ekstraksi 25 fitur (internal + eksternal)</p>
+                <p class="step-desc">Model membaca 18 fitur harga/volume BBCA serta 7 fitur eksternal (IHSG <code>^JKSE</code>, peer bank <code>BBRI/BMRI/BBNI</code>, dan kurs <code>IDR=X</code>) dengan <em>left-join</em> &amp; <code>ffill()</code> saja.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -722,8 +633,8 @@ with tab_metode:
             """
             <div class="step-card">
                 <div class="step-num">2</div>
-                <p class="step-title">Estimasi return harian</p>
-                <p class="step-desc">Model memperkirakan persentase return hari kerja berikutnya (bukan harga absolut secara langsung), lalu mengonversinya kembali ke harga penutupan rupiah.</p>
+                <p class="step-title">Pipeline RF_abs_error anti-leakage</p>
+                <p class="step-desc"><code>Winsorizer</code> dan <code>StandardScaler</code> berada di dalam <code>Pipeline</code> bersama <code>RandomForestRegressor(criterion='absolute_error', max_depth=3, min_samples_leaf=25)</code>.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -735,8 +646,8 @@ with tab_metode:
             """
             <div class="step-card">
                 <div class="step-num">3</div>
-                <p class="step-title">500 jalur simulasi Monte Carlo</p>
-                <p class="step-desc">Untuk horizon lebih dari 1 hari, langkah prediksi diulang pada 500 jalur berbeda. Setiap langkah menambahkan kejutan acak (residual) yang diambil dari pergerakan nyata 250 hari terakhir.</p>
+                <p class="step-title">500 jalur simulasi kontinu</p>
+                <p class="step-desc">Untuk hari +2 s.d. +20, harga internal tetap kontinu dan return eksternal masa depan diasumsikan netral (<code>0.0</code>), dengan kejutan acak dari pool residual polos 250 hari terakhir.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -746,22 +657,21 @@ with tab_metode:
             """
             <div class="step-card">
                 <div class="step-num">4</div>
-                <p class="step-title">Nilai tengah &amp; rentang 80%</p>
-                <p class="step-desc">Garis prediksi adalah median (persentil ke-50) dari 500 jalur tersebut, sedangkan area biru muda membatasi persentil ke-10 hingga ke-90 sebagai rentang ketidakpastian.</p>
+                <p class="step-title">Fraksi harga BEI &amp; rentang 80%</p>
+                <p class="step-desc">Prediksi adalah median (persentil 50) dan pita biru membatasi persentil 10–90. Pembulatan fraksi BEI (kelipatan Rp25 untuk harga &ge; Rp5.000) hanya diterapkan pada output akhir.</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
-
     st.write("")
-    st.caption("Sumber data: Yahoo Finance (BBCA.JK), harga penutupan yang sudah disesuaikan dengan stock split.")
+    st.caption("Sumber data: Yahoo Finance (BBCA.JK, ^JKSE, BBRI.JK, BMRI.JK, BBNI.JK, IDR=X).")
 
 # --- Footer ---
 st.markdown(
     """
     <div class="bbca-footer">
-        <span>Prediksi Harga Penutupan BBCA · Proyek Akhir Datascape Academy 2026</span>
-        <span>Hanya untuk tujuan edukasi — bukan rekomendasi investasi.</span>
+        <span>Prediksi Harga Penutupan BBCA (RekaBCA v2) · Proyek Akhir Datascape Academy 2026</span>
+        <span>Hanya untuk tujuan riset dan edukasi — bukan rekomendasi investasi.</span>
     </div>
     """,
     unsafe_allow_html=True,

@@ -1,0 +1,15 @@
+# Backup artifact model lama
+model_bbca_v1_backup.joblib
+
+# Cache & file temporer Python / Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Virtual environment & editor
+.venv/
+venv/
+.DS_Store
+Thumbs.db
